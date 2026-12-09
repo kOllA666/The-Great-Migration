@@ -1,0 +1,11 @@
+[project]
+name = "proxmox-migrator"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["tzdata"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]
+# Dumps all thread stacks if a single test runs longer than this (no pytest-timeout plugin).
+faulthandler_timeout = 120
