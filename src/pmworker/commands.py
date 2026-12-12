@@ -14,8 +14,10 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+from datetime import datetime
 
-from pmcore.models import MigrationPlan, validate_plan
+from pmcore.models import MaintenanceWindow, MigrationPlan, validate_plan
 from pmcore.states import PLAN_STATE_LABELS, PlanState, VmState
 from pmworker.admins import AdminIdentity
 from pmworker.clock import Clock
@@ -37,10 +39,27 @@ CANCELLABLE = frozenset(
     }
 )
 RESUMABLE = frozenset({PlanState.HALTED, PlanState.PAUSED_WINDOW_END})
+# START_MISSED too: a rescheduled plan that misses its new start keeps started_at, so save_plan refuses it.
+RESCHEDULABLE = RESUMABLE | {PlanState.START_MISSED}
 
 _SCHEDULABLE = frozenset({PlanState.DRAFT, PlanState.START_MISSED})
 _CREDENTIALS_CLOSED = frozenset({PlanState.DONE, PlanState.CANCELLED})
 _NEEDS_ADMIN = frozenset({VmState.FAILED, VmState.NEEDS_ADMIN})
+
+
+def _window_timing_errors(window: MaintenanceWindow, now: datetime) -> list[str]:
+    """Problems of a new window relative to now (German texts; empty list = usable).
+
+    Only called for a window that validate_plan accepted, so start_utc()/end_utc() work and end > start.
+    The scheduler starts a plan at the earliest at window start and marks it START_MISSED after start + 15 min.
+    """
+    # Start exactly at now is fine: the scheduler starts at now >= start. A start in the past is refused even when
+    # it lies within the scheduler's grace: "start now" means a start time a minute ahead, never a late one.
+    if window.end_utc() <= now:
+        return ["Das Wartungsfenster ist schon vorbei."]
+    if window.start_utc() < now:
+        return ["Der Start des Wartungsfensters liegt in der Vergangenheit."]
+    return []
 
 
 class CommandError(Exception):
@@ -144,10 +163,10 @@ class PlanCommands:
                 raise Conflict(f"Kundenprofil passt nicht zum Plan – Profil für {plan.customer_id} speichern.")
             if state not in _SCHEDULABLE:
                 raise self._lost(plan_id)
-            # Cleared before the transition: once SCHEDULED, the scheduler may start the plan at once and mark
-            # it started, which a later clear_started would wipe. Nobody else leaves DRAFT/START_MISSED while
-            # this lock is held.
-            self._store.clear_started(plan_id)
+            # A started plan (a rescheduled one that missed its new start) goes through reschedule: wiping
+            # started_at here would make the half-migrated plan editable again.
+            if self._store.started_at(plan_id) is not None:
+                raise Conflict("Plan wurde schon gestartet – neues Wartungsfenster über „Neu einplanen“ setzen.")
             if not self._store.transition_plan(plan_id, _SCHEDULABLE, PlanState.SCHEDULED):
                 raise self._lost(plan_id)
             self._forget(plan_id)
@@ -207,6 +226,53 @@ class PlanCommands:
             self._event(plan_id, "plan_resume_requested", f"Fortsetzen angefordert von {actor.name}.", actor)
             self._start_plan(plan_id)
             return self._state(plan_id)
+
+    def reschedule(self, plan_id: str, window: MaintenanceWindow, actor: AdminIdentity) -> PlanState:
+        """Give a halted, paused or missed plan a new window and schedule it again.
+
+        Only the window changes. started_at and the VM states stay: finished VMs are not migrated again, and the
+        plan still counts as started (save_plan keeps refusing edits). Like ``schedule``, this approves the
+        source-side actions for the new window.
+        """
+        with self._lock:
+            state = self._state(plan_id)
+            if not self._steps_available:
+                raise Conflict("Diese Worker-Version enthält noch keine Migrationsschritte (folgen mit Plan 4).")
+            plan = self._store.load_plan(plan_id)
+            profile = self._profiles.load()
+            if profile is None or profile.customer_id != plan.customer_id:
+                raise Conflict(f"Kundenprofil passt nicht zum Plan – Profil für {plan.customer_id} speichern.")
+            if state not in RESCHEDULABLE:
+                raise Conflict(
+                    f"Plan hat den Zustand {PLAN_STATE_LABELS[state]} und kann nicht neu eingeplant werden."
+                )
+            moved = replace(plan, window=window)
+            try:
+                errors = validate_plan(moved)
+            except (OSError, OverflowError) as exc:
+                # A time zone name the OS rejects (too long) or a date outside the UTC range (as in _parse_plan).
+                raise Invalid([f"Wartungsfenster nicht auswertbar ({type(exc).__name__})."]) from None
+            if not errors:  # the timing check needs a window that converts to UTC
+                errors = _window_timing_errors(window, self._clock.now())
+            if errors:
+                raise Invalid(errors)
+            stuck = sorted(key for key, vm in self._store.vm_states(plan_id).items() if vm in _NEEDS_ADMIN)
+            if stuck:
+                raise Conflict(
+                    f"VMs im Zustand FAILED oder NEEDS_ADMIN müssen erst zurückgesetzt werden: {', '.join(stuck)}."
+                )
+            if not self._store.replace_plan_if(moved, RESCHEDULABLE, PlanState.SCHEDULED):
+                raise self._lost(plan_id)
+            self._forget(plan_id)
+            self._event(
+                plan_id,
+                "plan_rescheduled",
+                f"Plan neu eingeplant von {actor.name} für {window.start_local.isoformat()} bis "
+                f"{window.end_local.isoformat()} ({window.tz}): Eingriffe an der Quellseite genehmigt. "
+                f"(Fehlerverhalten: {profile.failure_policy.value})",
+                actor,
+            )
+        return PlanState.SCHEDULED
 
     def reset_vm(self, plan_id: str, vm_key: str, actor: AdminIdentity) -> None:
         with self._lock:

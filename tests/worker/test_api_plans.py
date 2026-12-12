@@ -108,6 +108,7 @@ ADMIN_ROUTES = [
     ("PUT", "/v1/plans/plan-1"),
     ("POST", "/v1/plans/plan-1/schedule"),
     ("POST", "/v1/plans/plan-1/resume"),
+    ("POST", "/v1/plans/plan-1/reschedule"),
     ("POST", "/v1/plans/plan-1/cancel"),
     ("POST", "/v1/plans/plan-1/vms/w1-vm1/reset"),
     ("PUT", "/v1/plans/plan-1/credentials"),
@@ -464,6 +465,50 @@ def test_cancel_and_resume(env):
     env.store.save_plan(make_plan(), PlanState.HALTED)
     r = env.call("POST", "/v1/plans/plan-1/resume")
     assert r.status == 200 and r.body == {"state": "HALTED"}  # the fake start callback does nothing
+
+
+NEW_WINDOW = {"start_local": "2030-06-01T22:00:00", "end_local": "2030-06-02T06:00:00", "tz": "Europe/Berlin"}
+
+
+def test_reschedule_paused_plan(env):
+    put_plan(env)
+    env.store.save_plan(make_plan(), PlanState.PAUSED_WINDOW_END)
+    r = env.call("POST", "/v1/plans/plan-1/reschedule", {"window": NEW_WINDOW})
+    assert (r.status, r.body) == (200, {"state": "SCHEDULED"})
+    assert env.store.load_plan("plan-1").window.start_local.isoformat() == "2030-06-01T22:00:00"
+    assert env.call("POST", "/v1/plans/plan-1/reschedule", {"window": NEW_WINDOW}).status == 409
+
+
+@pytest.mark.parametrize(
+    "body, reason",
+    [
+        ({}, "window"),
+        ({"window": None}, "window"),
+        ({"window": {**NEW_WINDOW, "tz": 5}}, "tz"),
+        ({"window": {**NEW_WINDOW, "start_local": "morgen früh"}}, "ValueError"),
+    ],
+    ids=["missing", "null", "tz-type", "bad-date"],
+)
+def test_reschedule_malformed_window_is_422_without_echo(env, body, reason):
+    put_plan(env)
+    env.store.save_plan(make_plan(), PlanState.HALTED)
+    r = env.call("POST", "/v1/plans/plan-1/reschedule", body)
+    assert r.status == 422 and r.body["error"].startswith("Wartungsfenster ungültig: ")
+    assert reason in r.body["error"] and "morgen" not in text(r)
+    assert env.store.plan_state("plan-1") == PlanState.HALTED
+
+
+@pytest.mark.parametrize(
+    "window",
+    [{**NEW_WINDOW, "tz": "x" * 5000}, {**NEW_WINDOW, "start_local": "0001-01-01T00:00:00"}],
+    ids=["long-tz", "year-1"],
+)
+def test_reschedule_unevaluable_window_is_422_not_500(env, window):
+    put_plan(env)
+    env.store.save_plan(make_plan(), PlanState.HALTED)
+    r = env.call("POST", "/v1/plans/plan-1/reschedule", {"window": window})
+    assert r.status == 422, r.body
+    assert r.body["errors"][0].startswith("Wartungsfenster nicht auswertbar (")
 
 
 def test_reset_vm(env):

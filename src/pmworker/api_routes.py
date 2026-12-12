@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from datetime import datetime
 
 from pmcore.models import (
     CustomerProfile,
+    MaintenanceWindow,
     MigrationPlan,
     plan_from_dict,
     plan_to_dict,
@@ -80,15 +82,17 @@ _VM_SPEC = {
     "service_checks": ("list", {"port": _is_int}),
     "guest_credential_key": _is_str_or_none,
 }
+_WINDOW_SPEC = {"start_local": _is_str, "end_local": _is_str, "tz": _is_str}
 _PLAN_SPEC = {
     "plan_id": _is_str,
     "customer_id": _is_str,
     "waves": ("list", {"vms": ("list", _VM_SPEC)}),
-    "window": ("dict?", {"start_local": _is_str, "end_local": _is_str, "tz": _is_str}),
+    "window": ("dict?", _WINDOW_SPEC),
     "max_parallel": _is_int,
     "package_set": _is_str,
     "required_credentials": _is_str_list,
 }
+_RESCHEDULE_SPEC = {"window": ("dict", _WINDOW_SPEC)}
 _PROFILE_SPEC = {
     "customer_id": _is_str,
     "name": _is_str,
@@ -283,6 +287,24 @@ def plan_routes(commands: PlanCommands, store: Store, vault: CredentialVault, pr
 
         return handler
 
+    def reschedule(ctx: Context) -> Response:
+        assert ctx.actor is not None
+        body = ctx.json()
+        problem = _problem(body, _RESCHEDULE_SPEC)
+        if problem is not None:
+            return _malformed("Wartungsfenster", problem)
+        raw = body["window"]
+        try:
+            window = MaintenanceWindow(
+                start_local=datetime.fromisoformat(raw["start_local"]),
+                end_local=datetime.fromisoformat(raw["end_local"]),
+                tz=raw["tz"],
+            )
+        except ValueError as exc:  # unreadable date; the exception text may hold the input
+            return _malformed("Wartungsfenster", type(exc).__name__)
+        state = commands.reschedule(ctx.params["plan_id"], window, ctx.actor)
+        return Response(200, {"state": state.value})
+
     def reset_vm(ctx: Context) -> Response:
         assert ctx.actor is not None
         commands.reset_vm(ctx.params["plan_id"], ctx.params["vm_key"], ctx.actor)
@@ -322,6 +344,7 @@ def plan_routes(commands: PlanCommands, store: Store, vault: CredentialVault, pr
         Route("PUT", "/v1/plans/{plan_id}", put_plan, "admin"),
         Route("POST", "/v1/plans/{plan_id}/schedule", state_command("schedule"), "admin"),
         Route("POST", "/v1/plans/{plan_id}/resume", state_command("resume"), "admin"),
+        Route("POST", "/v1/plans/{plan_id}/reschedule", reschedule, "admin"),
         Route("POST", "/v1/plans/{plan_id}/cancel", state_command("cancel"), "admin"),
         Route("POST", "/v1/plans/{plan_id}/vms/{vm_key}/reset", reset_vm, "admin"),
         Route("PUT", "/v1/plans/{plan_id}/credentials", enter_credentials, "admin"),

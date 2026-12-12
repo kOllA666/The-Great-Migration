@@ -194,6 +194,26 @@ class Store:
                 raise KeyError(f"Unbekannter Plan: {plan_id}")
             return False
 
+    def replace_plan_if(self, plan: MigrationPlan, allowed_from: Collection[PlanState], to: PlanState) -> bool:
+        """Compare-and-set like ``transition_plan``, but writes the plan itself in the same UPDATE.
+
+        Start time, VM states, steps and events are kept (as in ``save_plan``).
+        """
+        allowed = [state.value for state in allowed_from]
+        with self._lock, self._conn:
+            changed = 0
+            if allowed:
+                placeholders = ", ".join("?" for _ in allowed)
+                changed = self._conn.execute(
+                    f"UPDATE plans SET plan_json = ?, state = ? WHERE plan_id = ? AND state IN ({placeholders})",
+                    (json.dumps(plan_to_dict(plan)), to.value, plan.plan_id, *allowed),
+                ).rowcount
+            if changed:
+                return True
+            if self._conn.execute("SELECT 1 FROM plans WHERE plan_id = ?", (plan.plan_id,)).fetchone() is None:
+                raise KeyError(f"Unbekannter Plan: {plan.plan_id}")
+            return False
+
     def list_plans(self) -> list[tuple[str, PlanState]]:
         with self._lock:
             rows = self._conn.execute("SELECT plan_id, state FROM plans ORDER BY plan_id").fetchall()
@@ -202,10 +222,6 @@ class Store:
     def mark_started(self, plan_id: str, at: datetime) -> None:
         iso = _to_iso(at)
         if self._write("UPDATE plans SET started_at = ? WHERE plan_id = ?", (iso, plan_id)) == 0:
-            raise KeyError(f"Unbekannter Plan: {plan_id}")
-
-    def clear_started(self, plan_id: str) -> None:
-        if self._write("UPDATE plans SET started_at = NULL WHERE plan_id = ?", (plan_id,)) == 0:
             raise KeyError(f"Unbekannter Plan: {plan_id}")
 
     def started_at(self, plan_id: str) -> datetime | None:

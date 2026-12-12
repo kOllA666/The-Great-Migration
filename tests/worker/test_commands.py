@@ -12,6 +12,7 @@ from pmworker.admins import AdminIdentity
 from pmworker.commands import (
     CANCELLABLE,
     EDITABLE,
+    RESCHEDULABLE,
     RESUMABLE,
     CommandError,
     Conflict,
@@ -234,10 +235,15 @@ def test_schedule_and_save_with_damaged_profile_raise_profile_damaged(tmp_path, 
         c.save_plan(make_plan(), MAE)
     assert store.plan_state("plan-1") == PlanState.DRAFT and events(store) == [] and forgotten == []
 
-def test_schedule_clears_stale_started_at_and_forgets(cmds, store, forgotten):
+def test_schedule_of_started_plan_is_rejected_and_points_to_reschedule(cmds, store, forgotten):
+    # A rescheduled plan that missed its new start is START_MISSED with started_at set. Scheduling it would wipe
+    # started_at and make the half-migrated plan editable again; reschedule keeps it.
     put(store, PlanState.START_MISSED); store.mark_started("plan-1", datetime(2026, 12, 1, tzinfo=UTC))
-    cmds.schedule("plan-1", MAE)
-    assert store.started_at("plan-1") is None and forgotten == ["plan-1"]
+    with pytest.raises(Conflict) as e:
+        cmds.schedule("plan-1", MAE)
+    assert str(e.value) == "Plan wurde schon gestartet – neues Wartungsfenster über „Neu einplanen“ setzen."
+    assert store.started_at("plan-1") == datetime(2026, 12, 1, tzinfo=UTC)
+    assert store.plan_state("plan-1") == PlanState.START_MISSED and forgotten == [] and events(store) == []
 
 def test_other_admin_can_schedule_with_credentials_entered_by_first(cmds, store, vault):
     cmds.save_plan(make_plan(), MAE)
@@ -489,3 +495,137 @@ def test_cancel_finished_plan_is_rejected_with_state(cmds, store, state):
 def test_cancel_unknown_plan_is_not_found(cmds):
     with pytest.raises(NotFound, match="Unbekannter Plan: nope"):
         cmds.cancel("nope", MAE)
+
+
+# -- reschedule ------------------------------------------------------------------------------------------------
+# The clock fixture stands at 2027-01-01 01:00 Berlin time.
+
+OLD = make_plan(window_start="2026-12-31T22:00", window_end="2027-01-01T00:30")
+NEW_WINDOW = make_plan(window_start="2027-01-02T22:00", window_end="2027-01-03T06:00").window
+
+
+def test_reschedulable_states():
+    assert RESCHEDULABLE == {PlanState.HALTED, PlanState.PAUSED_WINDOW_END, PlanState.START_MISSED}
+
+
+@pytest.mark.parametrize("state", sorted(RESCHEDULABLE))
+def test_reschedule_sets_new_window_and_schedules(cmds, store, forgotten, started, state):
+    put(store, state, OLD)
+    assert cmds.reschedule("plan-1", NEW_WINDOW, KIM) == PlanState.SCHEDULED
+    assert store.plan_state("plan-1") == PlanState.SCHEDULED
+    assert store.load_plan("plan-1") == replace(OLD, window=NEW_WINDOW)
+    assert forgotten == ["plan-1"] and started == []  # the scheduler starts it when the new window opens
+    assert events(store) == [
+        (
+            "plan_rescheduled",
+            "Plan neu eingeplant von Kim für 2027-01-02T22:00:00 bis 2027-01-03T06:00:00 (Europe/Berlin): "
+            "Eingriffe an der Quellseite genehmigt. (Fehlerverhalten: halt_and_wait)",
+            "Kim",
+        )
+    ]
+
+
+def test_reschedule_keeps_started_at_and_finished_vms(cmds, store):
+    put(store, PlanState.PAUSED_WINDOW_END, OLD)
+    store.mark_started("plan-1", datetime(2026, 12, 31, 21, 0, tzinfo=UTC))
+    store.set_vm_state("plan-1", "w1-vm1", VmState.DONE)
+    cmds.reschedule("plan-1", NEW_WINDOW, MAE)
+    assert store.started_at("plan-1") == datetime(2026, 12, 31, 21, 0, tzinfo=UTC)
+    assert store.vm_state("plan-1", "w1-vm1") == VmState.DONE
+    # Still counts as started: the half-migrated plan cannot be edited afterwards.
+    with pytest.raises(Conflict, match="schon gestartet"):
+        cmds.save_plan(replace(OLD, window=NEW_WINDOW), MAE)
+
+
+@pytest.mark.parametrize("state", sorted(set(PlanState) - RESCHEDULABLE))
+def test_reschedule_rejected_in_other_states(cmds, store, forgotten, state):
+    put(store, state, OLD)
+    with pytest.raises(Conflict) as e:
+        cmds.reschedule("plan-1", NEW_WINDOW, MAE)
+    assert str(e.value) == f"Plan hat den Zustand {PLAN_STATE_LABELS[state]} und kann nicht neu eingeplant werden."
+    assert store.load_plan("plan-1") == OLD and store.plan_state("plan-1") == state
+    assert forgotten == [] and events(store) == []
+
+
+@pytest.mark.parametrize("vm_state", [VmState.FAILED, VmState.NEEDS_ADMIN])
+def test_reschedule_rejected_while_a_vm_needs_admin(cmds, store, vm_state):
+    put(store, PlanState.HALTED, OLD); store.set_vm_state("plan-1", "w1-vm1", vm_state)
+    with pytest.raises(Conflict, match="w1-vm1"):
+        cmds.reschedule("plan-1", NEW_WINDOW, MAE)
+    assert store.plan_state("plan-1") == PlanState.HALTED and events(store) == []
+
+
+def test_reschedule_invalid_window_is_invalid_and_changes_nothing(cmds, store):
+    put(store, PlanState.PAUSED_WINDOW_END, OLD)
+    backwards = replace(NEW_WINDOW, end_local=NEW_WINDOW.start_local)
+    with pytest.raises(Invalid) as e:
+        cmds.reschedule("plan-1", backwards, MAE)
+    assert e.value.errors == ["Das Ende des Wartungsfensters muss nach dem Start liegen."]
+    assert store.load_plan("plan-1") == OLD and store.plan_state("plan-1") == PlanState.PAUSED_WINDOW_END
+
+
+def test_reschedule_without_steps_is_rejected(make_cmds, store):
+    put(store, PlanState.PAUSED_WINDOW_END, OLD)
+    with pytest.raises(Conflict, match="Plan 4"):
+        make_cmds(steps_available=False).reschedule("plan-1", NEW_WINDOW, MAE)
+    assert store.plan_state("plan-1") == PlanState.PAUSED_WINDOW_END
+
+
+def test_reschedule_with_profile_of_other_customer_is_rejected(tmp_path, store, vault, forgotten, started, clock):
+    profiles = ProfileStore(tmp_path / "other.json")
+    profiles.save(replace(make_profile(), customer_id="kunde-2"))
+    c = PlanCommands(store, vault, profiles, forgotten.append, started.append, logging.getLogger("t"), True, clock)
+    put(store, PlanState.PAUSED_WINDOW_END, OLD)
+    with pytest.raises(Conflict, match="Kundenprofil passt nicht zum Plan"):
+        c.reschedule("plan-1", NEW_WINDOW, MAE)
+    assert store.plan_state("plan-1") == PlanState.PAUSED_WINDOW_END
+
+
+def test_reschedule_lost_compare_and_set_raises_conflict_without_event(cmds, store, monkeypatch):
+    put(store, PlanState.HALTED, OLD)
+    monkeypatch.setattr(store, "replace_plan_if", lambda *a: False)
+    with pytest.raises(Conflict, match="inzwischen"):
+        cmds.reschedule("plan-1", NEW_WINDOW, MAE)
+    assert events(store) == []
+
+
+def test_reschedule_unknown_plan_is_not_found(cmds):
+    with pytest.raises(NotFound, match="Unbekannter Plan: nope"):
+        cmds.reschedule("nope", NEW_WINDOW, MAE)
+
+
+def test_reschedule_takes_the_command_lock(cmds, store):
+    put(store, PlanState.HALTED, OLD)
+    done = threading.Event()
+    with cmds._lock:
+        t = threading.Thread(target=lambda: (cmds.reschedule("plan-1", NEW_WINDOW, MAE), done.set()))
+        t.start()
+        assert not done.wait(0.3)
+        assert store.plan_state("plan-1") == PlanState.HALTED
+    t.join(5)
+    assert done.is_set()
+
+
+@pytest.mark.parametrize(
+    "start, end, message",
+    [
+        ("2026-12-31T22:00", "2027-01-01T00:59", "Das Wartungsfenster ist schon vorbei."),
+        ("2026-12-31T22:00", "2027-01-01T01:00", "Das Wartungsfenster ist schon vorbei."),  # the end itself counts
+        ("2027-01-01T00:59", "2027-01-01T06:00", "Der Start des Wartungsfensters liegt in der Vergangenheit."),
+    ],
+    ids=["ended", "ends-now", "started-a-minute-ago"],
+)
+def test_reschedule_window_in_the_past_is_invalid_and_changes_nothing(cmds, store, start, end, message):
+    put(store, PlanState.PAUSED_WINDOW_END, OLD)
+    window = make_plan(window_start=start, window_end=end).window
+    with pytest.raises(Invalid) as e:
+        cmds.reschedule("plan-1", window, MAE)
+    assert e.value.errors == [message]
+    assert store.load_plan("plan-1") == OLD and store.plan_state("plan-1") == PlanState.PAUSED_WINDOW_END
+    assert events(store) == []
+
+
+def test_reschedule_window_starting_right_now_is_accepted(cmds, store):
+    put(store, PlanState.PAUSED_WINDOW_END, OLD)
+    window = make_plan(window_start="2027-01-01T01:00", window_end="2027-01-01T06:00").window
+    assert cmds.reschedule("plan-1", window, MAE) == PlanState.SCHEDULED

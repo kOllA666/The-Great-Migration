@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -340,6 +341,29 @@ def test_transition_plan_unknown_plan_raises_keyerror(store):
         store.transition_plan("nope", set(), PlanState.RUNNING)
 
 
+def test_replace_plan_if_swaps_plan_and_state_together(store):
+    store.mark_started("plan-1", T0)
+    store.set_vm_state("plan-1", "w1-vm1", VmState.DONE)
+    store.set_plan_state("plan-1", PlanState.PAUSED_WINDOW_END)
+    moved = make_plan(window_start="2027-02-01T22:00", window_end="2027-02-02T06:00")
+    assert store.replace_plan_if(moved, {PlanState.PAUSED_WINDOW_END}, PlanState.SCHEDULED) is True
+    assert store.load_plan("plan-1") == moved and store.plan_state("plan-1") == PlanState.SCHEDULED
+    # Start time and VM progress survive: the plan stays "already started" and finished VMs are not redone.
+    assert store.started_at("plan-1") == T0 and store.vm_state("plan-1", "w1-vm1") == VmState.DONE
+
+
+def test_replace_plan_if_lost_compare_and_set_changes_nothing(store):
+    original = store.load_plan("plan-1")
+    moved = make_plan(window_start="2027-02-01T22:00", window_end="2027-02-02T06:00")
+    assert store.replace_plan_if(moved, {PlanState.HALTED}, PlanState.SCHEDULED) is False
+    assert store.load_plan("plan-1") == original and store.plan_state("plan-1") == PlanState.SCHEDULED
+
+
+def test_replace_plan_if_unknown_plan_raises_keyerror(store):
+    with pytest.raises(KeyError):
+        store.replace_plan_if(replace(make_plan(), plan_id="nope"), {PlanState.HALTED}, PlanState.SCHEDULED)
+
+
 def test_reset_vm_drops_steps_and_sets_pending(store):
     store.set_vm_state("plan-1", "w1-vm1", VmState.NEEDS_ADMIN)
     store.set_vm_state("plan-1", "w1-vm2", VmState.FAILED)
@@ -422,13 +446,3 @@ def test_last_progress_at_with_only_steps(store, clock):
     clock.advance(timedelta(minutes=3))
     store.set_step("plan-1", "w1-vm1", StepName.TRANSFER, StepStatus.RUNNING)
     assert store.last_progress_at("plan-1") == T0 + timedelta(minutes=3)
-
-
-def test_clear_started(store):
-    store.mark_started("plan-1", T0)
-    store.clear_started("plan-1")
-    assert store.started_at("plan-1") is None
-    store.clear_started("plan-1")  # idempotent
-    assert store.started_at("plan-1") is None
-    with pytest.raises(KeyError):
-        store.clear_started("nope")
