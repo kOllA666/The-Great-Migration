@@ -302,3 +302,133 @@ def test_steps_table_has_the_r41_columns_and_schema_version_stays_1(tmp_path):
         assert raw.execute("SELECT version FROM schema_version").fetchall() == [(1,)]
     finally:
         raw.close()
+
+
+# --- Plan 2, Task 3: compare-and-set, VM reset and read helpers for the admin API ---------------------
+
+
+@pytest.fixture
+def clock():
+    return FakeClock(T0)
+
+
+@pytest.fixture
+def store(tmp_path, clock):
+    s = Store(tmp_path / "w.sqlite", clock=clock)
+    s.save_plan(make_plan(), PlanState.SCHEDULED)
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def test_transition_plan_only_from_allowed_states(store):
+    assert store.transition_plan("plan-1", {PlanState.SCHEDULED}, PlanState.RUNNING) is True
+    assert store.plan_state("plan-1") == PlanState.RUNNING
+    assert store.transition_plan("plan-1", {PlanState.SCHEDULED}, PlanState.CANCELLED) is False
+    assert store.plan_state("plan-1") == PlanState.RUNNING
+    assert store.transition_plan("plan-1", [PlanState.HALTED, PlanState.RUNNING], PlanState.DONE) is True
+    assert store.plan_state("plan-1") == PlanState.DONE
+    assert store.transition_plan("plan-1", set(), PlanState.RUNNING) is False
+    assert store.plan_state("plan-1") == PlanState.DONE
+
+
+def test_transition_plan_unknown_plan_raises_keyerror(store):
+    with pytest.raises(KeyError):
+        store.transition_plan("nope", {PlanState.SCHEDULED}, PlanState.RUNNING)
+    with pytest.raises(KeyError):
+        store.transition_plan("nope", set(), PlanState.RUNNING)
+
+
+def test_reset_vm_drops_steps_and_sets_pending(store):
+    store.set_vm_state("plan-1", "w1-vm1", VmState.NEEDS_ADMIN)
+    store.set_vm_state("plan-1", "w1-vm2", VmState.FAILED)
+    store.set_step("plan-1", "w1-vm1", StepName.PRECHECK, StepStatus.DONE, data={"a": 1})
+    store.set_step("plan-1", "w1-vm1", StepName.TRANSFER, StepStatus.FAILED, detail="x")
+    store.set_step("plan-1", "w1-vm2", StepName.TRANSFER, StepStatus.FAILED, detail="y")
+    store.reset_vm("plan-1", "w1-vm1")
+    assert store.vm_state("plan-1", "w1-vm1") == VmState.PENDING
+    assert store.vm_states("plan-1") == {"w1-vm1": VmState.PENDING, "w1-vm2": VmState.FAILED}
+    assert store.step_record("plan-1", "w1-vm1", StepName.PRECHECK) == StepRecord(
+        StepStatus.PENDING, "", False, {}, None, None
+    )
+    assert store.step_status("plan-1", "w1-vm1", StepName.TRANSFER) == StepStatus.PENDING
+    # The other VM is untouched.
+    assert set(store.step_records("plan-1")) == {("w1-vm2", StepName.TRANSFER)}
+    assert store.step_records("plan-1")[("w1-vm2", StepName.TRANSFER)].detail == "y"
+
+
+def test_vm_states_and_step_records_list_everything_stored_for_the_plan(store, clock):
+    assert store.vm_states("plan-1") == {} and store.step_records("plan-1") == {}
+    store.set_vm_state("plan-1", "w1-vm1", VmState.RUNNING)
+    store.set_step("plan-1", "w1-vm1", StepName.PRECHECK, StepStatus.RUNNING)
+    clock.advance(timedelta(seconds=5))
+    store.set_step("plan-1", "w1-vm1", StepName.PRECHECK, StepStatus.DONE, needs_rework=True, data={"ip": "10.0.0.1"})
+    assert store.vm_states("plan-1") == {"w1-vm1": VmState.RUNNING}
+    assert store.step_records("plan-1") == {
+        ("w1-vm1", StepName.PRECHECK): StepRecord(
+            StepStatus.DONE, "", True, {"ip": "10.0.0.1"}, T0, T0 + timedelta(seconds=5)
+        )
+    }
+    assert all(isinstance(step, StepName) for _, step in store.step_records("plan-1"))
+
+
+def test_events_since_pages_by_id(store):
+    for n in range(5):
+        store.append_event("plan-1", f"k{n}", f"m{n}", actor="admin-a" if n == 0 else None)
+    first = store.events_since("plan-1", 0, 2)
+    assert [e.kind for _, e in first] == ["k0", "k1"]
+    assert first[0][1].actor == "admin-a"
+    ids = [i for i, _ in first]
+    assert ids == sorted(ids) and ids[0] < ids[1]
+    second = store.events_since("plan-1", ids[-1], 2)  # after_id is exclusive
+    assert [e.kind for _, e in second] == ["k2", "k3"]
+    rest = store.events_since("plan-1", second[-1][0], 10)
+    assert [e.kind for _, e in rest] == ["k4"]
+    assert store.events_since("plan-1", rest[-1][0], 10) == []
+    assert all(isinstance(i, int) for i, _ in first + second + rest)
+
+
+def test_events_since_only_returns_events_of_the_plan(store):
+    from dataclasses import replace as dc_replace
+
+    store.save_plan(dc_replace(make_plan(), plan_id="plan-2"), PlanState.SCHEDULED)
+    store.append_event("plan-2", "other", "x")
+    store.append_event("plan-1", "mine", "y")
+    assert [e.kind for _, e in store.events_since("plan-1", 0, 10)] == ["mine"]
+
+
+def test_last_progress_at_takes_latest_of_events_and_steps(store, clock):
+    assert store.last_progress_at("plan-1") is None
+    store.append_event("plan-1", "k", "m")  # T0
+    assert store.last_progress_at("plan-1") == T0
+    clock.advance(timedelta(minutes=1))
+    store.set_step("plan-1", "w1-vm1", StepName.TRANSFER, StepStatus.RUNNING)  # started_at T0+1
+    assert store.last_progress_at("plan-1") == T0 + timedelta(minutes=1)
+    clock.advance(timedelta(minutes=9))
+    store.set_step("plan-1", "w1-vm1", StepName.TRANSFER, StepStatus.DONE)  # finished_at T0+10
+    assert store.last_progress_at("plan-1") == T0 + timedelta(minutes=10)
+    # An event with an explicit, later time (given in another offset) wins.
+    later = datetime(2027, 1, 9, 23, 0, tzinfo=timezone(timedelta(hours=1)))  # = 22:00 UTC = T0 + 60 min
+    store.append_event("plan-1", "k", "m", at=later)
+    assert store.last_progress_at("plan-1") == T0 + timedelta(minutes=60)
+    # An earlier explicit event changes nothing.
+    store.append_event("plan-1", "k", "m", at=T0 - timedelta(days=1))
+    assert store.last_progress_at("plan-1") == T0 + timedelta(minutes=60)
+    assert store.last_progress_at("plan-1").utcoffset() == timedelta(0)
+
+
+def test_last_progress_at_with_only_steps(store, clock):
+    clock.advance(timedelta(minutes=3))
+    store.set_step("plan-1", "w1-vm1", StepName.TRANSFER, StepStatus.RUNNING)
+    assert store.last_progress_at("plan-1") == T0 + timedelta(minutes=3)
+
+
+def test_clear_started(store):
+    store.mark_started("plan-1", T0)
+    store.clear_started("plan-1")
+    assert store.started_at("plan-1") is None
+    store.clear_started("plan-1")  # idempotent
+    assert store.started_at("plan-1") is None
+    with pytest.raises(KeyError):
+        store.clear_started("nope")

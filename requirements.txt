@@ -1,1 +1,4 @@
 tzdata==2026.6
+cryptography==51.0.1
+cffi==2.1.1
+pycparser==3.12

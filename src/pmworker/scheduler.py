@@ -15,6 +15,7 @@ Rules (spec 7.7):
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from datetime import timedelta
 
@@ -47,7 +48,18 @@ class Scheduler:
         self._grace = start_grace
         self._log = log if log is not None else logging.getLogger("pmworker.scheduler")
         # plan_id -> stored state at hand-off. In memory only: a worker restart starts empty on purpose.
+        # forget() runs in API threads while tick() runs in the scheduler thread: every access holds
+        # _handed_off_lock, which is never held during store calls or start_plan.
         self._handed_off: dict[str, PlanState] = {}
+        self._handed_off_lock = threading.Lock()
+
+    def forget(self, plan_id: str) -> None:
+        """Drop the hand-off memory of the plan (thread-safe): the next tick() judges it afresh.
+
+        Called after an admin changed something the stored state does not show, e.g. entered credentials.
+        """
+        with self._handed_off_lock:
+            self._handed_off.pop(plan_id, None)
 
     def tick(self) -> dict[str, PlanState]:
         """Check all plans once. Returns the plans whose stored state this call changed (hand-offs are not changes)."""
@@ -59,14 +71,17 @@ class Scheduler:
             return changed
         for plan_id, state in plans:
             if state not in _HANDLED_STATES:
-                self._handed_off.pop(plan_id, None)
+                with self._handed_off_lock:
+                    self._handed_off.pop(plan_id, None)
                 continue
             try:
-                if self._handed_off.get(plan_id) == state:
+                with self._handed_off_lock:
+                    already_handed_off = self._handed_off.get(plan_id) == state
+                if already_handed_off:
                     # Already handed to the engine, nothing has changed since. Still SCHEDULED: the engine failed
                     # before its first state write, so the start can still be missed (R43).
                     if state == PlanState.SCHEDULED:
-                        self._miss_stale_hand_off(plan_id, changed)
+                        self._miss_stale_hand_off(plan_id, state, changed)
                     continue
                 self._handle(plan_id, state, changed)
             except Exception as exc:  # noqa: BLE001 - one bad plan must not stop the others
@@ -92,11 +107,11 @@ class Scheduler:
                 if now < start:
                     return
                 if now > start + self._grace:
-                    self._start_missed(plan, changed)
+                    self._start_missed(plan, state, changed)
                     return
             if missing:
                 if state == PlanState.SCHEDULED:
-                    self._wait_for_credentials(plan, missing, changed)
+                    self._wait_for_credentials(plan, state, missing, changed)
                 return
         else:
             # Resume after a restart: the engine (or recover_after_restart) already alerted about missing credentials.
@@ -104,34 +119,47 @@ class Scheduler:
                 return
             if plan.window is not None and now >= plan.window.end_utc():
                 self._transition(
-                    plan, PlanState.PAUSED_WINDOW_END, "plan_paused_window_end", AlertEvent.PLAN_HALTED,
+                    plan, state, PlanState.PAUSED_WINDOW_END, "plan_paused_window_end", AlertEvent.PLAN_HALTED,
                     "Wartungsfenster beendet, bevor der Plan fortgesetzt werden konnte – Plan pausiert",
                     changed,
                 )
                 return
 
-        self._start_plan(plan_id)
-        self._handed_off[plan_id] = state
+        # Recorded before start_plan: a forget() from now on (e.g. credentials entered while the engine runs)
+        # is not overwritten by a late record.
+        with self._handed_off_lock:
+            self._handed_off[plan_id] = state
+        try:
+            self._start_plan(plan_id)
+        except Exception:
+            # Not handed off: tried again on the next tick.
+            with self._handed_off_lock:
+                self._handed_off.pop(plan_id, None)
+            raise
 
-    def _miss_stale_hand_off(self, plan_id: str, changed: dict[str, PlanState]) -> None:
+    def _miss_stale_hand_off(self, plan_id: str, state: PlanState, changed: dict[str, PlanState]) -> None:
         plan = self._store.load_plan(plan_id)
         if plan.window is None or not self._clock.now() > plan.window.start_utc() + self._grace:
             return
         # Dropped first: if the transition fails, the next tick treats the plan as not handed off and retries.
-        self._handed_off.pop(plan_id, None)
-        self._start_missed(plan, changed)
+        with self._handed_off_lock:
+            self._handed_off.pop(plan_id, None)
+        self._start_missed(plan, state, changed)
 
-    def _start_missed(self, plan: MigrationPlan, changed: dict[str, PlanState]) -> None:
+    def _start_missed(self, plan: MigrationPlan, from_state: PlanState, changed: dict[str, PlanState]) -> None:
         self._transition(
-            plan, PlanState.START_MISSED, "start_missed", AlertEvent.START_MISSED,
+            plan, from_state, PlanState.START_MISSED, "start_missed", AlertEvent.START_MISSED,
             f"Startzeit verpasst (Toleranz {self._grace_text()} überschritten)"
             " – Plan wird nicht verspätet gestartet",
             changed,
         )
 
-    def _wait_for_credentials(self, plan: MigrationPlan, missing: list[str], changed: dict[str, PlanState]) -> None:
+    def _wait_for_credentials(
+        self, plan: MigrationPlan, from_state: PlanState, missing: list[str], changed: dict[str, PlanState]
+    ) -> None:
         self._transition(
-            plan, PlanState.WAITING_FOR_CREDENTIALS, "waiting_for_credentials", AlertEvent.WAITING_FOR_CREDENTIALS,
+            plan, from_state, PlanState.WAITING_FOR_CREDENTIALS, "waiting_for_credentials",
+            AlertEvent.WAITING_FOR_CREDENTIALS,
             f"Zugangsdaten fehlen: {', '.join(missing)}. Plan wartet auf Eingabe.",
             changed,
         )
@@ -139,6 +167,7 @@ class Scheduler:
     def _transition(
         self,
         plan: MigrationPlan,
+        from_state: PlanState,
         state: PlanState,
         kind: str,
         event: AlertEvent,
@@ -146,8 +175,15 @@ class Scheduler:
         changed: dict[str, PlanState],
     ) -> None:
         # R42: the alert goes out even if a store write fails; the error then reaches tick()'s per-plan handler.
-        with self._alerts.emit_after_writes(Alert(event, plan.customer_id, plan.plan_id, message=message), self._log):
-            self._store.set_plan_state(plan.plan_id, state)
+        alert = Alert(event, plan.customer_id, plan.plan_id, message=message)
+        with self._alerts.emit_after_writes(alert, self._log) as writes:
+            # Compare-and-set: an admin may have changed the plan since list_plans(). Lost: no event, no alert.
+            if not self._store.transition_plan(plan.plan_id, {from_state}, state):
+                writes.skip()
+                self._log.warning(
+                    "Plan %s hat seinen Zustand inzwischen geändert, Übergang nach %s entfällt.", plan.plan_id, state
+                )
+                return
             changed[plan.plan_id] = state
             self._store.append_event(plan.plan_id, kind, message)
 

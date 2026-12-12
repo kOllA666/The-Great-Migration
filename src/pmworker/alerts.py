@@ -43,6 +43,17 @@ _DETAILS_SUPPRESSED = "(Details unterdrückt)"
 STORE_WRITE_FAILED_NOTE = "(Speichern im Zustandsspeicher fehlgeschlagen)"
 
 
+class AlertAfterWrites:
+    """Yielded by ``emit_after_writes``. ``skip()``: the block did not write anything worth an alert."""
+
+    def __init__(self) -> None:
+        self.skipped = False
+
+    def skip(self) -> None:
+        """No alert if the block ends without an exception; with an exception the alert still goes out (R42)."""
+        self.skipped = True
+
+
 class AlertDispatcher:
     def __init__(
         self,
@@ -74,16 +85,18 @@ class AlertDispatcher:
             return _DETAILS_SUPPRESSED
 
     @contextmanager
-    def emit_after_writes(self, alert: Alert, log: logging.Logger) -> Iterator[None]:
-        """Run the store writes of the with-block, then always emit ``alert`` (R42).
+    def emit_after_writes(self, alert: Alert, log: logging.Logger) -> Iterator[AlertAfterWrites]:
+        """Run the store writes of the with-block, then emit ``alert`` (R42).
 
         An alert never depends on a successful store write: if the block raises, the error is logged
         (redacted, no exc_info), the alert goes out with STORE_WRITE_FAILED_NOTE and the error is re-raised,
-        so the caller's existing error handling still applies.
+        so the caller's existing error handling still applies. If the block called ``skip()`` on the yielded
+        object and ended without an exception (e.g. a compare-and-set that lost), no alert goes out.
         """
+        handle = AlertAfterWrites()
         failed = True
         try:
-            yield
+            yield handle
             failed = False
         except Exception as exc:
             try:
@@ -95,7 +108,10 @@ class AlertDispatcher:
                 pass
             raise
         finally:
-            self.emit(replace(alert, message=f"{alert.message} {STORE_WRITE_FAILED_NOTE}".strip()) if failed else alert)
+            if failed:
+                self.emit(replace(alert, message=f"{alert.message} {STORE_WRITE_FAILED_NOTE}".strip()))
+            elif not handle.skipped:
+                self.emit(alert)
 
     def _redacted(self, alert: Alert) -> Alert:
         try:

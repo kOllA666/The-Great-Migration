@@ -117,21 +117,32 @@ class PlanEngine:
             customer_id = plan.customer_id
             missing = self._vault.missing(plan_id, plan.required_credentials)
             if missing:
-                return self._wait_for_credentials(plan, missing)
-            self._enter_running(plan)
-            return self._execute(plan)
+                if self._wait_for_credentials(plan, state, missing):
+                    return PlanState.WAITING_FOR_CREDENTIALS
+            elif self._enter_running(plan, state):
+                return self._execute(plan)
         except Exception as exc:  # noqa: BLE001 - the plan must never stay RUNNING
             return self._halt_unexpected(plan_id, customer_id, exc)
+        # Lost a compare-and-set (e.g. an admin cancelled the plan meanwhile): nothing was written. Read outside
+        # the try: if the read fails, run() returns HALTED without writing over the admin's state.
+        return self._store.plan_state(plan_id)
 
-    def _wait_for_credentials(self, plan: MigrationPlan, missing: list[str]) -> PlanState:
+    def _wait_for_credentials(self, plan: MigrationPlan, from_state: PlanState, missing: list[str]) -> bool:
+        """Park the plan only if the stored state is still ``from_state``. False: lost, nothing written, no alert."""
         message = f"Zugangsdaten fehlen: {', '.join(missing)}. Plan wartet auf Eingabe."
         alert = Alert(AlertEvent.WAITING_FOR_CREDENTIALS, plan.customer_id, plan.plan_id, message=message)
-        with self._alerts.emit_after_writes(alert, self._log):
-            self._store.set_plan_state(plan.plan_id, PlanState.WAITING_FOR_CREDENTIALS)
+        with self._alerts.emit_after_writes(alert, self._log) as writes:
+            if not self._store.transition_plan(plan.plan_id, {from_state}, PlanState.WAITING_FOR_CREDENTIALS):
+                writes.skip()
+                self._log.warning(
+                    "Plan %s hat seinen Zustand inzwischen geändert, Warten auf Zugangsdaten entfällt.", plan.plan_id
+                )
+                return False
             self._store.append_event(plan.plan_id, "waiting_for_credentials", message)
-        return PlanState.WAITING_FOR_CREDENTIALS
+        return True
 
-    def _enter_running(self, plan: MigrationPlan) -> None:
+    def _enter_running(self, plan: MigrationPlan, from_state: PlanState) -> bool:
+        """Enter RUNNING only if the stored state is still ``from_state``. False: lost, nothing written, no alert."""
         count = sum(len(wave.vms) for wave in plan.waves)
         # mark_started always overwrites, so only call it for a fresh start. A started_at from an earlier window
         # (plan rescheduled via save_plan) does not count; the scheduler classifies resumes by the same predicate.
@@ -143,11 +154,15 @@ class PlanEngine:
             message = f"Plan fortgesetzt: {count} VMs in {len(plan.waves)} Wellen."
             kind = "plan_resumed"
         alert = Alert(AlertEvent.PLAN_STARTED, plan.customer_id, plan.plan_id, message=message)
-        with self._alerts.emit_after_writes(alert, self._log):
-            self._store.set_plan_state(plan.plan_id, PlanState.RUNNING)
+        with self._alerts.emit_after_writes(alert, self._log) as writes:
+            if not self._store.transition_plan(plan.plan_id, {from_state}, PlanState.RUNNING):
+                writes.skip()
+                self._log.warning("Plan %s hat seinen Zustand inzwischen geändert, Start entfällt.", plan.plan_id)
+                return False
             if fresh:
                 self._store.mark_started(plan.plan_id, self._clock.now())
             self._store.append_event(plan.plan_id, kind, message)
+        return True
 
     def _execute(self, plan: MigrationPlan) -> PlanState:
         policy = self._profile_lookup(plan.customer_id).failure_policy
@@ -196,7 +211,12 @@ class PlanEngine:
         rework = sum(1 for s in states if s == VmState.DONE_WITH_REWORK)
         message = f"Plan abgeschlossen: {moved} VMs umgezogen, davon {rework} mit Nacharbeit."
         alert = Alert(AlertEvent.PLAN_FINISHED, plan.customer_id, plan.plan_id, message=message)
-        return self._finish(PlanState.DONE, alert)
+        try:
+            return self._finish(PlanState.DONE, alert)
+        finally:
+            # A finished plan needs no credentials any more. Cleared after the DONE event and the alert, which
+            # still need the vault to redact; also cleared if the DONE write failed (HALTED/PAUSED keep theirs).
+            self._vault.clear(plan.plan_id)
 
     def _halt_unexpected(self, plan_id: str, customer_id: str, exc: Exception) -> PlanState:
         # The last handler: if the HALTED write fails as well, the alert has gone out and run() returns HALTED.

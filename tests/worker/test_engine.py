@@ -72,6 +72,53 @@ def test_secret_never_reaches_disk_after_full_run(engine_env, tmp_path):
     assert all(secret not in a.message for a in engine_env.sink.alerts)
 
 
+# --- F2: credentials leave RAM once the plan is DONE ---------------------------------------------------------
+
+
+def test_credentials_are_cleared_once_the_plan_is_done(engine_env):
+    plan = make_plan(waves=1, vms_per_wave=2); engine_env.save(plan)
+    assert engine_env.vault.missing(plan.plan_id, plan.required_credentials) == []
+    assert engine_env.engine.run(plan.plan_id) == PlanState.DONE
+    assert engine_env.vault.missing(plan.plan_id, plan.required_credentials) == list(plan.required_credentials)
+    with pytest.raises(KeyError):
+        engine_env.vault.entered_by(plan.plan_id, "pve_token")
+
+def test_credentials_of_other_plans_survive_a_done_plan(engine_env):
+    plan = make_plan(); engine_env.save(plan)
+    engine_env.vault.put("other-plan", "pve_token", "S3cr3t-andere", entered_by="admin-a")
+    engine_env.engine.run(plan.plan_id)
+    assert engine_env.vault.missing("other-plan", ["pve_token"]) == []
+
+def test_secret_is_still_redacted_in_the_done_event_and_alert(engine_env, tmp_path):
+    secret = "S3cr3t-Wert-4711"
+    plan = make_plan(); engine_env.save(plan)
+    engine_env.vault.put(plan.plan_id, "pve_token", secret, entered_by="admin-a")
+    engine_env.steps_log_text(f"login mit {secret}")
+    assert engine_env.engine.run(plan.plan_id) == PlanState.DONE  # the clear comes after the DONE event and alert
+    engine_env.store.close()
+    for f in [engine_env.db_path, *engine_env.db_path.parent.glob("*.sqlite-*")]:
+        assert secret.encode() not in f.read_bytes()
+    assert all(secret not in a.message for a in engine_env.sink.alerts)
+
+def test_credentials_are_cleared_even_if_the_done_write_fails(engine_env):
+    plan = make_plan(); engine_env.save(plan)
+    flaky = FlakyStore(engine_env.store)
+    flaky.fail_once("set_plan_state", when=lambda plan_id, state: state == PlanState.DONE)
+    assert engine_env.engine_with(store=flaky).run(plan.plan_id) == PlanState.HALTED
+    assert engine_env.vault.missing(plan.plan_id, plan.required_credentials) == list(plan.required_credentials)
+
+def test_halted_plan_keeps_its_credentials_for_resume(engine_env):
+    plan = make_plan(); engine_env.save(plan); engine_env.fail("w1-vm1", "TRANSFER")
+    assert engine_env.engine.run(plan.plan_id) == PlanState.HALTED
+    assert engine_env.vault.missing(plan.plan_id, plan.required_credentials) == []
+
+def test_paused_plan_keeps_its_credentials_for_resume(engine_env):
+    plan = make_plan(waves=1, vms_per_wave=2, max_parallel=1, window_minutes=60); engine_env.save(plan)
+    engine_env.advance_clock_when_vm_finishes("w1-vm1", minutes=61)
+    assert engine_env.engine.run(plan.plan_id) == PlanState.PAUSED_WINDOW_END
+    assert engine_env.vault.missing(plan.plan_id, plan.required_credentials) == []
+
+
 # --- R22/R23: submission, window end, failure precedence ---------------------------------------
 
 
@@ -225,10 +272,12 @@ def test_engine_level_error_halts_plan_and_never_leaves_it_running(engine_env):
 def test_each_vm_gets_its_own_context_and_policy_comes_from_profile(engine_env):
     plan = make_plan(waves=1, vms_per_wave=2); engine_env.save(plan)
     seen = []
+    credentials = []
 
     class SpyStep(FakeStep):
         def run(self, ctx):
             seen.append(ctx)
+            credentials.append(ctx.credential("pve_token").reveal())  # read while running: DONE clears the vault
             return StepOutcome(ok=True)
 
     engine = engine_env.engine_with(step_factory=lambda vm: [SpyStep(StepName.PRECHECK, timeout_s=5)])
@@ -236,7 +285,7 @@ def test_each_vm_gets_its_own_context_and_policy_comes_from_profile(engine_env):
     assert len(seen) == 2
     assert seen[0].cancel is not seen[1].cancel and seen[0].shared is not seen[1].shared
     assert all(c.log.name.startswith(engine_env.logger.name) for c in seen)
-    assert seen[0].credential("pve_token").reveal() == "test-credential-value"
+    assert credentials == ["test-credential-value"] * 2
 
 
 # --- R28: safety, never restart FAILED / NEEDS_ADMIN VMs ------------------------------------------
@@ -475,6 +524,10 @@ def test_halt_alert_goes_out_even_if_halting_cannot_be_stored(engine_env, caplog
         def set_plan_state(self, plan_id, state):
             raise sqlite3.OperationalError("disk I/O error")
 
+        # Plan 2: state now written via transition_plan (R6)
+        def transition_plan(self, plan_id, allowed_from, to):
+            raise sqlite3.OperationalError("disk I/O error")
+
     with caplog.at_level(logging.ERROR, logger=engine_env.logger.name):
         assert engine_env.engine_with(store=NoStateWrites(engine_env.store)).run(plan.plan_id) == PlanState.HALTED
     assert engine_env.sink.events() == [AlertEvent.PLAN_STARTED, AlertEvent.PLAN_HALTED]
@@ -536,3 +589,53 @@ def test_engine_events_and_step_times_use_the_injected_clock(engine_env):
     assert [e.at for e in engine_env.store.events(plan.plan_id)] == [now, now]
     rec = engine_env.store.step_record(plan.plan_id, "w1-vm1", StepName.VERIFY)
     assert rec.started_at == now and rec.finished_at == now
+
+
+# --- Plan 2, Task 3: compare-and-set when entering RUNNING -----------------------------------------------
+
+
+class _StaleStateStore(FlakyStore):
+    """plan_state() answers SCHEDULED once (the engine's read), while an admin has already cancelled the plan."""
+
+    def __init__(self, store) -> None:  # noqa: ANN001
+        super().__init__(store)
+        self.stale_reads = 1
+
+    def plan_state(self, plan_id):  # noqa: ANN001, ANN201
+        if self.stale_reads:
+            self.stale_reads -= 1
+            return PlanState.SCHEDULED
+        return self._store.plan_state(plan_id)
+
+
+def test_engine_does_not_start_a_plan_cancelled_meanwhile(engine_env, caplog):
+    plan = make_plan(); engine_env.save(plan)  # with credentials: the run reaches _enter_running
+    engine_env.store.set_plan_state(plan.plan_id, PlanState.CANCELLED)
+    engine = engine_env.engine_with(store=_StaleStateStore(engine_env.store))
+    with caplog.at_level(logging.WARNING, logger=engine_env.logger.name):
+        assert engine.run(plan.plan_id) == PlanState.CANCELLED
+    assert engine_env.sink.events() == []
+    assert engine_env.vm_start_order() == []
+    assert engine_env.store.started_at(plan.plan_id) is None
+    assert engine_env.store.events(plan.plan_id) == []
+    assert engine_env.store.plan_state(plan.plan_id) == PlanState.CANCELLED
+    assert engine_env.store.vm_states(plan.plan_id) == {}
+    assert any(
+        "hat seinen Zustand inzwischen geändert, Start entfällt" in r.getMessage() for r in caplog.records
+    )
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_engine_does_not_park_a_plan_cancelled_meanwhile_when_credentials_are_missing(engine_env, caplog):
+    plan = make_plan()
+    engine_env.store.save_plan(plan, PlanState.SCHEDULED)  # no credentials in the vault (cancel cleared them)
+    engine_env.store.set_plan_state(plan.plan_id, PlanState.CANCELLED)
+    engine = engine_env.engine_with(store=_StaleStateStore(engine_env.store))
+    with caplog.at_level(logging.WARNING, logger=engine_env.logger.name):
+        assert engine.run(plan.plan_id) == PlanState.CANCELLED
+    assert engine_env.sink.events() == []
+    assert engine_env.store.events(plan.plan_id) == []
+    assert engine_env.store.plan_state(plan.plan_id) == PlanState.CANCELLED
+    assert engine_env.vm_start_order() == []
+    assert any("hat seinen Zustand inzwischen geändert" in r.getMessage() for r in caplog.records)
+    assert all(r.exc_info is None for r in caplog.records)

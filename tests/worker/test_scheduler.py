@@ -359,7 +359,10 @@ def test_run_in_new_window_then_crash_recovery_resumes_instead_of_missing(engine
     engine_env.store.set_plan_state(plan.plan_id, PlanState.RUNNING)
     assert recover_after_restart(engine_env.store, engine_env.alerts) == [plan.plan_id]
 
-    engine_env.clock.set_local("2027-01-16T22:40")  # past the grace, credentials still in the vault
+    # The finished run cleared the vault (DONE); in a real crash it would be empty as well. The admin enters the
+    # credentials again, which is the precondition of this test.
+    engine_env.vault.put(plan.plan_id, "pve_token", "test-credential-value", entered_by="test")
+    engine_env.clock.set_local("2027-01-16T22:40")  # past the grace, credentials in the vault again
     assert scheduler.tick() == {}
     assert handed == [plan.plan_id]
     assert engine_env.store.plan_state(plan.plan_id) == PlanState.WAITING_FOR_CREDENTIALS
@@ -434,7 +437,7 @@ def test_start_missed_alert_goes_out_although_the_event_write_fails(sched_env, c
 def test_start_missed_alert_goes_out_although_the_state_write_fails(sched_env):
     sched_env.save(make_plan(window_start="2027-01-09T22:00"), PlanState.SCHEDULED)
     flaky, scheduler = _flaky_scheduler(sched_env)
-    flaky.fail_once("set_plan_state")
+    flaky.fail_once("transition_plan")  # Plan 2: state now written via transition_plan (R6)
     sched_env.clock.set_local("2027-01-09T22:16")
     assert scheduler.tick() == {}
     assert sched_env.store.plan_state("plan-1") == PlanState.SCHEDULED
@@ -487,3 +490,59 @@ def test_handed_off_waiting_plan_is_not_touched_by_the_r43_rule(sched_env):
     assert sched_env.started == ["plan-1"]  # handed off in WAITING
     sched_env.clock.set_local("2027-01-16T22:30")
     assert sched_env.tick() == {} and sched_env.store.plan_state("plan-1") == PlanState.WAITING_FOR_CREDENTIALS
+
+
+# -- Plan 2, Task 3: compare-and-set against admins, and forget() -------------------------------------
+
+
+class _AdminRacesListing(FlakyStore):
+    """list_plans() returns the listing, then an admin cancels the plan before the scheduler acts on it."""
+
+    def list_plans(self):  # noqa: ANN201
+        plans = self._store.list_plans()
+        self._store.set_plan_state("plan-1", PlanState.CANCELLED)
+        return plans
+
+
+@pytest.mark.parametrize("credentials, at", [(True, "2027-01-09T22:16"), (False, "2027-01-09T22:00")])
+def test_transition_lost_to_admin_writes_no_event_and_no_alert(sched_env, credentials, at):
+    # credentials=True: START_MISSED is lost; credentials=False: WAITING_FOR_CREDENTIALS is lost.
+    sched_env.save(make_plan(window_start="2027-01-09T22:00"), PlanState.SCHEDULED)
+    if not credentials:
+        sched_env.vault.clear("plan-1")
+    scheduler = Scheduler(
+        _AdminRacesListing(sched_env.store), sched_env.vault, sched_env.alerts, sched_env.clock,
+        sched_env.started.append,
+    )
+    sched_env.clock.set_local(at)
+    assert scheduler.tick() == {}
+    assert sched_env.store.plan_state("plan-1") == PlanState.CANCELLED
+    assert sched_env.store.events("plan-1") == []
+    assert sched_env.sink.alerts == [] and sched_env.started == []
+
+
+def test_transition_lost_in_a_stale_hand_off_writes_no_event_and_no_alert(sched_env):
+    sched_env.save(make_plan(window_start="2027-01-09T22:00"), PlanState.SCHEDULED)
+    sched_env.clock.set_local("2027-01-09T22:00"); sched_env.tick()
+    assert sched_env.started == ["plan-1"]
+    scheduler = sched_env.scheduler
+    scheduler._store = _AdminRacesListing(sched_env.store)
+    sched_env.clock.set_local("2027-01-09T22:16")
+    assert scheduler.tick() == {}
+    assert sched_env.store.plan_state("plan-1") == PlanState.CANCELLED
+    assert sched_env.store.events("plan-1") == [] and sched_env.sink.alerts == []
+
+
+def test_forget_lets_a_waiting_plan_be_handed_off_again(sched_env):
+    sched_env.save(make_plan(), PlanState.WAITING_FOR_CREDENTIALS)
+    sched_env.tick()
+    assert sched_env.started == ["plan-1"]  # handed off in WAITING
+    sched_env.vault.clear("plan-1")  # the engine found the credentials missing: plan stays WAITING
+    sched_env.tick()
+    sched_env.fill_credentials("plan-1")
+    sched_env.tick()
+    assert sched_env.started == ["plan-1"]  # control: without forget() the unchanged state is not handed off again
+    sched_env.scheduler.forget("plan-1")
+    sched_env.scheduler.forget("unbekannt")  # unknown plan: no error
+    sched_env.tick()
+    assert sched_env.started == ["plan-1", "plan-1"]

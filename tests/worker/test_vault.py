@@ -96,3 +96,13 @@ def test_redacting_filter_never_raises_if_redaction_fails(caplog):
     record = caplog.records[0]
     assert record.exc_info is None and record.exc_text is None and record.stack_info is None
     assert "S3cr3t" not in caplog.text and "unterdrückt" in record.getMessage()
+
+
+def test_vault_redacts_system_secret_and_clear_keeps_it():
+    v = CredentialVault(); v.put("p1", "a", "plan-wert-1", entered_by="x"); v.put_system("teams_webhook_sig", "sys-wert-2")
+    assert v.redact("a=plan-wert-1 b=sys-wert-2") == "a=*** b=***"
+    v.clear("p1")
+    assert v.redact("a=plan-wert-1 b=sys-wert-2") == "a=plan-wert-1 b=***"
+    v.remove_system("teams_webhook_sig")
+    assert v.redact("b=sys-wert-2") == "b=sys-wert-2"
+    v.remove_system("teams_webhook_sig")  # removing an unknown key is not an error

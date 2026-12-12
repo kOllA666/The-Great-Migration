@@ -8,7 +8,7 @@ serialized by a lock.
 import json
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -174,6 +174,26 @@ class Store:
         if self._write("UPDATE plans SET state = ? WHERE plan_id = ?", (state.value, plan_id)) == 0:
             raise KeyError(f"Unbekannter Plan: {plan_id}")
 
+    def transition_plan(self, plan_id: str, allowed_from: Collection[PlanState], to: PlanState) -> bool:
+        """Compare-and-set: set ``to`` only if the stored state is in ``allowed_from``. False if it is not.
+
+        One atomic UPDATE; the existence check for an unknown plan (KeyError) runs under the same lock.
+        """
+        allowed = [state.value for state in allowed_from]
+        with self._lock, self._conn:
+            changed = 0
+            if allowed:
+                placeholders = ", ".join("?" for _ in allowed)
+                changed = self._conn.execute(
+                    f"UPDATE plans SET state = ? WHERE plan_id = ? AND state IN ({placeholders})",
+                    (to.value, plan_id, *allowed),
+                ).rowcount
+            if changed:
+                return True
+            if self._conn.execute("SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)).fetchone() is None:
+                raise KeyError(f"Unbekannter Plan: {plan_id}")
+            return False
+
     def list_plans(self) -> list[tuple[str, PlanState]]:
         with self._lock:
             rows = self._conn.execute("SELECT plan_id, state FROM plans ORDER BY plan_id").fetchall()
@@ -182,6 +202,10 @@ class Store:
     def mark_started(self, plan_id: str, at: datetime) -> None:
         iso = _to_iso(at)
         if self._write("UPDATE plans SET started_at = ? WHERE plan_id = ?", (iso, plan_id)) == 0:
+            raise KeyError(f"Unbekannter Plan: {plan_id}")
+
+    def clear_started(self, plan_id: str) -> None:
+        if self._write("UPDATE plans SET started_at = NULL WHERE plan_id = ?", (plan_id,)) == 0:
             raise KeyError(f"Unbekannter Plan: {plan_id}")
 
     def started_at(self, plan_id: str) -> datetime | None:
@@ -202,6 +226,24 @@ class Store:
             "SELECT state FROM vm_states WHERE plan_id = ? AND vm_key = ?", (plan_id, vm_key)
         )
         return VmState.PENDING if row is None else VmState(row[0])
+
+    def vm_states(self, plan_id: str) -> dict[str, VmState]:
+        """Every stored VM state of the plan; a VM never written is missing (it counts as PENDING)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT vm_key, state FROM vm_states WHERE plan_id = ? ORDER BY vm_key", (plan_id,)
+            ).fetchall()
+        return {vm_key: VmState(state) for vm_key, state in rows}
+
+    def reset_vm(self, plan_id: str, vm_key: str) -> None:
+        """In one transaction: drop every step of the VM and set the VM to PENDING (it starts from scratch)."""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM steps WHERE plan_id = ? AND vm_key = ?", (plan_id, vm_key))
+            self._conn.execute(
+                "INSERT INTO vm_states (plan_id, vm_key, state) VALUES (?, ?, ?) "
+                "ON CONFLICT(plan_id, vm_key) DO UPDATE SET state = excluded.state",
+                (plan_id, vm_key, VmState.PENDING.value),
+            )
 
     def set_step(
         self,
@@ -266,6 +308,22 @@ class Store:
             _from_iso_or_none(started_at), _from_iso_or_none(finished_at),
         )
 
+    def step_records(self, plan_id: str) -> dict[tuple[str, StepName], StepRecord]:
+        """Every stored step of the plan, keyed by (vm_key, step); a step never written is missing."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT vm_key, step, status, detail, needs_rework, data_json, started_at, finished_at FROM steps "
+                "WHERE plan_id = ? ORDER BY vm_key, step",
+                (plan_id,),
+            ).fetchall()
+        return {
+            (vm_key, StepName(step)): StepRecord(
+                StepStatus(status), detail, bool(rework), json.loads(data_json),
+                _from_iso_or_none(started_at), _from_iso_or_none(finished_at),
+            )
+            for vm_key, step, status, detail, rework, data_json, started_at, finished_at in rows
+        }
+
     def step_status(self, plan_id: str, vm_key: str, step: StepName) -> StepStatus:
         row = self._read_one(
             "SELECT status FROM steps WHERE plan_id = ? AND vm_key = ? AND step = ?",
@@ -296,6 +354,29 @@ class Store:
                 (plan_id,),
             ).fetchall()
         return [Event(_from_iso(at), kind, message, actor) for at, kind, message, actor in rows]
+
+    def events_since(self, plan_id: str, after_id: int, limit: int) -> list[tuple[int, Event]]:
+        """At most ``limit`` events with an id greater than ``after_id``, ascending by id."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, at, kind, message, actor FROM events WHERE plan_id = ? AND id > ? ORDER BY id LIMIT ?",
+                (plan_id, after_id, limit),
+            ).fetchall()
+        return [(event_id, Event(_from_iso(at), kind, message, actor)) for event_id, at, kind, message, actor in rows]
+
+    def last_progress_at(self, plan_id: str) -> datetime | None:
+        """The latest of every event time and step start/end time of the plan; None if there is none.
+
+        Compared as datetimes in Python, not as SQL text.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT at FROM events WHERE plan_id = ? "
+                "UNION ALL SELECT started_at FROM steps WHERE plan_id = ? AND started_at IS NOT NULL "
+                "UNION ALL SELECT finished_at FROM steps WHERE plan_id = ? AND finished_at IS NOT NULL",
+                (plan_id, plan_id, plan_id),
+            ).fetchall()
+        return max((_from_iso(text) for (text,) in rows), default=None)
 
     def close(self) -> None:
         with self._lock:

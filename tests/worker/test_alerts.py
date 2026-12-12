@@ -91,3 +91,28 @@ def test_emit_after_writes_alerts_on_success_and_on_failure(caplog):
     ]
     assert "S3cr3t" not in caplog.text and "OSError" in caplog.text
     assert all(r.exc_info is None for r in caplog.records)
+
+
+# --- Plan 2, Task 3: a with-block whose write did not happen can skip its alert ----------------------
+
+
+def test_skip_suppresses_alert_when_block_succeeds():
+    sink = RecordingSink(); d = AlertDispatcher([sink], redact=lambda t: t, log=logging.getLogger("t"))
+    alert = Alert(AlertEvent.PLAN_STARTED, "kunde-1", "plan-1", message="gestartet")
+    with d.emit_after_writes(alert, logging.getLogger("t.writes")) as writes:
+        writes.skip()
+    assert sink.alerts == []
+    with d.emit_after_writes(alert, logging.getLogger("t.writes")) as writes:
+        pass  # bound but not skipped
+    assert [a.message for a in sink.alerts] == ["gestartet"]
+
+
+def test_skip_does_not_suppress_alert_when_block_raises(caplog):
+    sink = RecordingSink(); d = AlertDispatcher([sink], redact=lambda t: t, log=logging.getLogger("t"))
+    alert = Alert(AlertEvent.PLAN_STARTED, "kunde-1", "plan-1", message="gestartet")
+    with pytest.raises(OSError):
+        with d.emit_after_writes(alert, logging.getLogger("t.writes")) as writes:
+            writes.skip()
+            raise OSError("disk voll")
+    assert [a.message for a in sink.alerts] == ["gestartet (Speichern im Zustandsspeicher fehlgeschlagen)"]
+    assert all(r.exc_info is None for r in caplog.records)

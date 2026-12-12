@@ -15,6 +15,20 @@ class PlanState(StrEnum):
     CANCELLED = "CANCELLED"
 
 
+# German labels for admin-facing texts (PRTG text, error messages). API fields carry the enum value instead.
+PLAN_STATE_LABELS: dict[PlanState, str] = {
+    PlanState.DRAFT: "Entwurf",
+    PlanState.SCHEDULED: "geplant",
+    PlanState.WAITING_FOR_CREDENTIALS: "wartet auf Zugangsdaten",
+    PlanState.RUNNING: "läuft",
+    PlanState.HALTED: "angehalten",
+    PlanState.PAUSED_WINDOW_END: "pausiert (Fenster zu Ende)",
+    PlanState.START_MISSED: "Start verpasst",
+    PlanState.DONE: "fertig",
+    PlanState.CANCELLED: "abgebrochen",
+}
+
+
 class VmState(StrEnum):
     PENDING = "PENDING"
     RUNNING = "RUNNING"

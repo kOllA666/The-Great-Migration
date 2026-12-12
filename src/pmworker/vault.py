@@ -28,6 +28,17 @@ class CredentialVault:
         self._lock = threading.Lock()
         self._secrets: dict[str, dict[str, Secret]] = {}
         self._entered_by: dict[str, dict[str, str]] = {}
+        # System secrets (e.g. the Teams webhook URL) belong to no plan: clear(plan_id) leaves them alone.
+        self._system: dict[str, Secret] = {}
+
+    def put_system(self, key: str, value: str) -> None:
+        """Register a plan-independent secret for redaction (replaces an earlier value of the same key)."""
+        with self._lock:
+            self._system[key] = Secret(value)
+
+    def remove_system(self, key: str) -> None:
+        with self._lock:
+            self._system.pop(key, None)
 
     def put(self, plan_id: str, key: str, value: str, entered_by: str) -> None:
         with self._lock:
@@ -59,9 +70,10 @@ class CredentialVault:
             self._entered_by.pop(plan_id, None)
 
     def redact(self, text: str) -> str:
-        """Replace every stored value of all plans with ***, longest values first."""
+        """Replace every stored value of all plans and all system secrets with ***, longest values first."""
         with self._lock:
             values = {s.reveal() for plan in self._secrets.values() for s in plan.values()}
+            values.update(s.reveal() for s in self._system.values())
         # Empty values are skipped: str.replace("", "***") would mangle the whole text.
         for value in sorted((v for v in values if v), key=len, reverse=True):
             text = text.replace(value, "***")
