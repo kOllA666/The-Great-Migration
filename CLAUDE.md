@@ -8,7 +8,7 @@
 
 In Git Bash: `.venv/Scripts/python.exe -m pytest -q`. Geprüft mit `--collect-only -q`: erfasst alle Tests unter `tests/`.
 
-Stand nach Plan 2 (Worker-API + Admin-Identitäten, inkl. Abschluss-Fix-Welle): 785 Tests gesammelt, 785 bestanden, nichts übersprungen.
+Stand nach Plan 2 (Worker-API + Admin-Identitäten, inkl. Abschluss-Fix-Welle und Neu-Einplanen): 818 Tests gesammelt, 818 bestanden, nichts übersprungen.
 
 ## Hinweise
 
